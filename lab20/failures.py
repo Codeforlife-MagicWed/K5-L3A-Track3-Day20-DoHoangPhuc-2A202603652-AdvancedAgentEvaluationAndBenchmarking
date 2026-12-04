@@ -36,13 +36,49 @@ def classify_failure(rec: dict, task: dict, rules: dict, fresh_db: dict | None =
     calls = tool_calls_with_results(rec)
     good_writes = audit.successful_write_calls(rec)
     # TODO(Block 3.8 – failure rules: infra & simulator): rules 5a and 4
-    raise NotImplementedError("TODO(Block 3.8 – failure rules: infra & simulator)")
+    if rec.get("status") == "error" or rec.get("termination_reason") in {"infra_error", "max_turns"}:
+        return FAILURE_BUCKETS[4], f"status={rec.get('status')}, termination_reason={rec.get('termination_reason')}"
+    sd = audit.sim_drift_evidence(rec, task, fresh_db, rules)
+    if sd:
+        return FAILURE_BUCKETS[3], sd
+    if audit.has_uncertainty(rec, rules):
+        return FAILURE_BUCKETS[3], "user uncertainty marker"
+
     # TODO(Block 3.9 – failure rule: tool error): rule 2 (unrecovered tool error)
-    raise NotImplementedError("TODO(Block 3.9 – failure rule: tool error)")
+    for i, (tc, res) in enumerate(calls):
+        name = tc.get("name")
+        if name in WRITE_TOOLS and str(res).startswith("Error:"):
+            recovered = any(
+                tc2.get("name") == name and not str(res2).startswith("Error")
+                for tc2, res2 in calls[i + 1 :]
+            )
+            if not recovered:
+                return FAILURE_BUCKETS[1], f"unrecovered {name}: {str(res)[:80]}"
+
     # TODO(Block 3.10 – failure rule: policy): rule 1 (replay, check before applying each write)
-    raise NotImplementedError("TODO(Block 3.10 – failure rule: policy)")
+    env = RetailEnv()
+    for tc in good_writes:
+        name = tc["name"]
+        args = tc.get("arguments", {})
+        viols = check_action(env.db, name, args)
+        if viols:
+            return FAILURE_BUCKETS[0], f"{name} violated {','.join(viols)}"
+        env.call(name, args)
+
     # TODO(Block 3.11 – failure rules: truncation & state): rule 5b, rule 3, else Other
-    raise NotImplementedError("TODO(Block 3.11 – failure rules: truncation & state)")
+    if any(TRUNC in str(m.get("content", "")) for m in rec.get("messages", []) if m.get("role") == "tool") and not good_writes:
+        return FAILURE_BUCKETS[4], "tool output truncated by harness with no successful write"
+
+    golden_acts = [a for a in task.get("golden_actions", []) if a.get("name") in WRITE_TOOLS]
+    golden_orders = {a.get("arguments", {}).get("order_id") for a in golden_acts}
+    written_orders = {tc.get("arguments", {}).get("order_id") for tc in good_writes}
+    if len(good_writes) < len(golden_acts):
+        return FAILURE_BUCKETS[2], f"performed {len(good_writes)} writes < golden {len(golden_acts)}"
+    extra_orders = written_orders - golden_orders
+    if extra_orders:
+        return FAILURE_BUCKETS[2], f"wrote to unexpected order(s) {sorted(str(o) for o in extra_orders)}"
+
+    return OTHER_BUCKET, "no specific rule matched"
 
 
 def failure_breakdown(records: list[dict], tasks: dict, rules: dict) -> list[dict]:
@@ -63,4 +99,22 @@ def prioritise(rows: list[dict], leverage: dict[str, float]) -> list[dict]:
     bucket, count, share (= count / total failures, round 4), leverage, priority_score (= share * leverage,
     round 4), rank (1 = highest score; ties broken by higher count, then bucket name). Sorted by rank."""
     # TODO(Block 3.12 – prioritisation): Frequency x Fix-Leverage ranking
-    raise NotImplementedError("TODO(Block 3.12 – prioritisation)")
+    total = len(rows)
+    counts = Counter(r["bucket"] for r in rows)
+    items = []
+    for b in list(FAILURE_BUCKETS) + [OTHER_BUCKET]:
+        c = counts[b]
+        share = round(c / total, 4) if total else 0.0
+        lev = float(leverage.get(b, 0.0))
+        ps = round(share * lev, 4)
+        items.append({
+            "bucket": b,
+            "count": c,
+            "share": share,
+            "leverage": lev,
+            "priority_score": ps,
+        })
+    items.sort(key=lambda x: (-x["priority_score"], -x["count"], x["bucket"]))
+    for idx, item in enumerate(items, start=1):
+        item["rank"] = idx
+    return items
